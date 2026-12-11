@@ -7,8 +7,10 @@
 #include <simd/simd.h>
 
 #define MAX_HIDDEN 32
-#define IN_DIM 4      // x, y, z, latent_code
-#define OUT_DIM 1     // SDF distance
+#define IN_DIM 4
+#define OUT_DIM 1
+#define WEIGHT_COUNT 1249
+#define VOXEL_RES 48
 
 struct NetworkWeightsFP32 {
     float w1[MAX_HIDDEN * IN_DIM];
@@ -29,17 +31,17 @@ struct RenderUniforms {
     float cameraDist;
     int renderMode;      // 0 = Analytical Reference, 1 = Neural (sharp_smooth), 2 = Neural (ReLU)
     int hiddenSize;      // 16, 24, or 32
-    int instanceCount;   // number of instances in scene
-    int gridResolution;  // 3D grid resolution for GI/AO acceleration
+    int instanceCount;
+    int voxelRes;
 };
 
 struct InstanceData {
     simd_float3 position;
     float scale;
     float rotY;
-    float latentCode;    // -1.0 = Mechanical Gear/Arch, 0.0 = Chamfered Core, +1.0 = Ribbed Monolith
+    float latentCode;    // -1.0 = Slice 0, 0.0 = Slice 1, +1.0 = Slice 2
     int materialID;
-    float pad;
+    int archetypeIndex;  // 0, 1, or 2 in 3D texture array
 };
 
 struct TrainParams {
@@ -58,6 +60,14 @@ struct LossSample {
     float fp16QuantError;
     uint32_t nanCount;
     uint32_t infCount;
+};
+
+struct BakeParams {
+    int hiddenSize;
+    int activationType;
+    int voxelRes;
+    int archetypeIndex;
+    float latentCode;
 };
 
 #endif /* SharedTypes_h */

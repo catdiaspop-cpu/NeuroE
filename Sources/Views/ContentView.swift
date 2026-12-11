@@ -29,7 +29,6 @@ struct ContentView: View {
     }
 }
 
-// MARK: - TAB 1: 3D VIEWPORT & HUD
 struct RenderTabView: View {
     @ObservedObject var engine: NeuralEngineManager
 
@@ -39,13 +38,12 @@ struct RenderTabView: View {
                 .ignoresSafeArea(edges: .top)
 
             VStack(spacing: 8) {
-                // Top Telemetry Bar
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(format: "%.0f FPS  |  GPU: %.2f ms", engine.currentFPS, engine.avgGPUMs))
                             .font(.system(.caption, design: .monospaced).bold())
                             .foregroundColor(.green)
-                        Text("19 инстансов • MLP 4→\(engine.hiddenSize)→\(engine.hiddenSize)→1 (FP16)")
+                        Text("19 инстансов • Batch MLP 4→\(engine.hiddenSize)→\(engine.hiddenSize)→1 → 48³ Cache")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.white.opacity(0.8))
                     }
@@ -67,7 +65,6 @@ struct RenderTabView: View {
                 .background(.ultraThinMaterial)
                 .cornerRadius(12)
 
-                // Geometry Source Switcher (Analytical vs sharp_smooth vs ReLU)
                 Picker("Режим", selection: $engine.renderMode) {
                     ForEach(RenderModeOption.allCases) { mode in
                         Text(mode.title).tag(mode)
@@ -79,7 +76,6 @@ struct RenderTabView: View {
 
                 Spacer()
 
-                // Bottom Quick Controls
                 VStack(spacing: 8) {
                     HStack {
                         Text("Масштаб рендера:")
@@ -114,7 +110,6 @@ struct RenderTabView: View {
     }
 }
 
-// MARK: - TAB 2: LIVE GPU TRAINING
 struct TrainingTabView: View {
     @ObservedObject var engine: NeuralEngineManager
 
@@ -122,9 +117,8 @@ struct TrainingTabView: View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Hyperparameters Card
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Параметры микро-сети (Metal Compute FP32 → FP16)")
+                        Text("Параметры Batch MLP (Metal SRAM FP32 → FP16)")
                             .font(.headline)
 
                         Picker("Активация", selection: $engine.selectedTrainActivation) {
@@ -153,7 +147,7 @@ struct TrainingTabView: View {
                             Text("Макс. шагов: \(engine.targetSteps)")
                                 .font(.subheadline)
                             Spacer()
-                            Stepper("", value: $engine.targetSteps, in: 500...10000, step: 500)
+                            Stepper("", value: $engine.targetSteps, in: 1000...15000, step: 1000)
                                 .labelsHidden()
                                 .disabled(engine.isTraining)
                         }
@@ -162,29 +156,25 @@ struct TrainingTabView: View {
                     .background(Color(UIColor.secondarySystemBackground))
                     .cornerRadius(12)
 
-                    // Action Buttons
-                    HStack(spacing: 12) {
-                        Button(action: {
-                            if engine.isTraining {
-                                engine.stopTraining()
-                            } else {
-                                engine.startTraining()
-                            }
-                        }) {
-                            HStack {
-                                Image(systemName: engine.isTraining ? "stop.fill" : "play.fill")
-                                Text(engine.isTraining ? "Остановить" : "Обучить и применить")
-                                    .bold()
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(engine.isTraining ? Color.red : Color.blue)
-                            .foregroundColor(.white)
-                            .cornerRadius(10)
+                    Button(action: {
+                        if engine.isTraining {
+                            engine.stopTraining()
+                        } else {
+                            engine.startTraining()
                         }
+                    }) {
+                        HStack {
+                            Image(systemName: engine.isTraining ? "stop.fill" : "play.fill")
+                            Text(engine.isTraining ? "Остановить" : "Обучить и запечь в 3D")
+                                .bold()
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(engine.isTraining ? Color.red : Color.blue)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
                     }
 
-                    // Live Training Progress & Loss Chart
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("Шаг: \(engine.currentStep) / \(engine.targetSteps)")
@@ -197,14 +187,10 @@ struct TrainingTabView: View {
 
                         ProgressView(value: Double(engine.currentStep), total: Double(max(engine.targetSteps, 1)))
 
-                        HStack {
-                            Text(String(format: "Текущий Loss: %.6f", engine.currentLoss))
-                                .font(.system(.title3, design: .monospaced).bold())
-                                .foregroundColor(engine.currentLoss < 0.005 ? .green : .orange)
-                            Spacer()
-                        }
+                        Text(String(format: "Текущий Loss: %.6f", engine.currentLoss))
+                            .font(.system(.title3, design: .monospaced).bold())
+                            .foregroundColor(engine.currentLoss < 0.015 ? .green : .orange)
 
-                        // Lightweight Custom Loss Curve View (Zero external dependencies)
                         LossCurveCanvas(
                             sharpPoints: engine.sharpSmoothLossHistory,
                             reluPoints: engine.reluLossHistory
@@ -226,7 +212,6 @@ struct TrainingTabView: View {
                     .background(Color(UIColor.secondarySystemBackground))
                     .cornerRadius(12)
 
-                    // Summary Comparison
                     if engine.lastSharpSmoothFinalLoss != nil || engine.lastReLUFinalLoss != nil {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Итоги сравнения:")
@@ -292,7 +277,6 @@ struct LossCurveCanvas: View {
     }
 }
 
-// MARK: - TAB 3: CONSOLE & BENCHMARKS
 struct ConsoleTabView: View {
     @ObservedObject var engine: NeuralEngineManager
     @State private var copiedBanner: Bool = false

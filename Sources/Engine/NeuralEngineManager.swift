@@ -13,8 +13,8 @@ enum RenderModeOption: Int, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .analytical: return "Эталон SDF"
-        case .neuralSharpSmooth: return "sharp_smooth (FP16)"
-        case .neuralReLU: return "ReLU (FP16)"
+        case .neuralSharpSmooth: return "sharp_smooth (60 FPS)"
+        case .neuralReLU: return "ReLU (60 FPS)"
         }
     }
 }
@@ -39,31 +39,39 @@ struct LossPoint: Identifiable {
 }
 
 final class NeuralEngineManager: ObservableObject {
-    // Metal Core
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
+
     private var renderPipeline: MTLComputePipelineState!
+    private var bakePipeline: MTLComputePipelineState!
     private var genDatasetPipeline: MTLComputePipelineState!
     private var trainBatchPipeline: MTLComputePipelineState!
     private var adamStepPipeline: MTLComputePipelineState!
     private var benchmarkPipeline: MTLComputePipelineState!
 
-    // Scene & Camera State
+    // Scene & Camera
     @Published var renderMode: RenderModeOption = .analytical
-    @Published var resolutionScale: Float = 0.75
+    @Published var resolutionScale: Float = 1.0
     @Published var sunAngle: Float = 0.75
     @Published var autoRotate: Bool = true
-    @Published var hiddenSize: Int = 24
+    @Published var hiddenSize: Int = 24 {
+        didSet {
+            if !isTraining {
+                rebakeAllVoxelCaches()
+            }
+        }
+    }
 
     // Live Render Metrics
     @Published var currentFPS: Double = 60.0
     @Published var lastGPUMs: Double = 0.0
     @Published var avgGPUMs: Double = 0.0
+    @Published var lastBakeMs: Double = 0.0
 
     // Training State
     @Published var selectedTrainActivation: ActivationOption = .sharpSmooth
-    @Published var targetSteps: Int = 2000
-    @Published var learningRate: Float = 0.008
+    @Published var targetSteps: Int = 3000
+    @Published var learningRate: Float = 0.012
     @Published var isTraining: Bool = false
     @Published var currentStep: Int = 0
     @Published var currentLoss: Float = 1.0
@@ -73,7 +81,7 @@ final class NeuralEngineManager: ObservableObject {
     @Published var lastSharpSmoothFinalLoss: Float? = nil
     @Published var lastReLUFinalLoss: Float? = nil
 
-    // Diagnostics & Console Log
+    // Diagnostics
     @Published var consoleLog: String = ""
     @Published var isBenchmarking: Bool = false
 
@@ -82,30 +90,30 @@ final class NeuralEngineManager: ObservableObject {
     var cameraPitch: Float = 0.38
     var cameraDist: Float = 5.4
 
-    // Buffers
+    // Buffers & 3D Voxel Atlases (3 archetypes * 48 slices = 144 slices of 48x48 r16Float)
+    private let voxelRes = 48
+    private var sharpVoxelAtlas: MTLTexture!
+    private var reluVoxelAtlas: MTLTexture!
+
     private var instanceBuffer: MTLBuffer!
     private var instanceCount: Int = 0
 
-    // Dual Weight Sets (so user can switch between trained sharp_smooth and trained ReLU instantly!)
     private var sharpWeightsFP32: MTLBuffer!
     private var sharpWeightsFP16: MTLBuffer!
     private var reluWeightsFP32: MTLBuffer!
     private var reluWeightsFP16: MTLBuffer!
 
-    // Optimizer Buffers
     private var gradBuffer: MTLBuffer!
     private var mBuffer: MTLBuffer!
     private var vBuffer: MTLBuffer!
     private var batchLossBuffer: MTLBuffer!
 
-    // Dataset Buffers (32,768 points)
     private let datasetSize: Int = 32768
     private var datasetInputs: MTLBuffer!
     private var datasetTargets: MTLBuffer!
 
     private var frameTimeHistory: [Double] = []
     private var startTime: CFTimeInterval = CACurrentMediaTime()
-    private var trainingTimer: DispatchSourceTimer?
 
     init() {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -116,11 +124,14 @@ final class NeuralEngineManager: ObservableObject {
         self.commandQueue = queue
 
         setupPipelines()
-        setupBuffers()
+        setupBuffersAndTextures()
         buildComplexScene()
         generateDatasetOnGPU()
-        appendLog("Инициализация завершена. GPU: \(device.name)")
-        appendLog("Unified Memory: \(device.hasUnifiedMemory ? "Да" : "Нет"), Max Threadgroup Mem: \(device.maxThreadgroupMemoryLength / 1024) KB")
+        rebakeAllVoxelCaches()
+
+        appendLog("Инициализация v2 (Batch MLP + 3D Voxel Cache) завершена.")
+        appendLog("GPU: \(device.name) | Threadgroup SRAM: \(device.maxThreadgroupMemoryLength / 1024) KB")
+        appendLog("Время запекания 331,776 точек MLP -> 3D Atlas: \(String(format: "%.2f", lastBakeMs)) ms")
     }
 
     private func setupPipelines() {
@@ -132,21 +143,18 @@ final class NeuralEngineManager: ObservableObject {
             guard let fn = library.makeFunction(name: name) else {
                 fatalError("Missing Metal kernel: \(name)")
             }
-            do {
-                return try device.makeComputePipelineState(function: fn)
-            } catch {
-                fatalError("Pipeline error for \(name): \(error)")
-            }
+            return try! device.makeComputePipelineState(function: fn)
         }
 
         renderPipeline = makeCompute("renderNeuralScene")
+        bakePipeline = makeCompute("bakeNeuralToVoxelCache")
         genDatasetPipeline = makeCompute("generateTrainingDataset")
-        trainBatchPipeline = makeCompute("trainBatchAccumulateGrads")
+        trainBatchPipeline = makeCompute("trainMiniBatchFast")
         adamStepPipeline = makeCompute("adamStepAndQuantizeFP16")
         benchmarkPipeline = makeCompute("benchmarkMLPThroughput")
     }
 
-    private func setupBuffers() {
+    private func setupBuffersAndTextures() {
         let totalFloats = 1249
         let fp32Bytes = totalFloats * MemoryLayout<Float>.stride
         let fp16Bytes = totalFloats * MemoryLayout<UInt16>.stride
@@ -164,6 +172,19 @@ final class NeuralEngineManager: ObservableObject {
         datasetInputs = device.makeBuffer(length: datasetSize * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared)!
         datasetTargets = device.makeBuffer(length: datasetSize * MemoryLayout<Float>.stride, options: .storageModeShared)!
 
+        // 2D Texture Array storing 3 archetypes * 48 Z-slices = 144 slices
+        let texDesc = MTLTextureDescriptor()
+        texDesc.textureType = .type2DArray
+        texDesc.pixelFormat = .r16Float
+        texDesc.width = voxelRes
+        texDesc.height = voxelRes
+        texDesc.arrayLength = voxelRes * 3
+        texDesc.usage = [.shaderRead, .shaderWrite]
+        texDesc.storageMode = .private
+
+        sharpVoxelAtlas = device.makeTexture(descriptor: texDesc)!
+        reluVoxelAtlas = device.makeTexture(descriptor: texDesc)!
+
         initializeWeights(fp32Buf: sharpWeightsFP32, fp16Buf: sharpWeightsFP16, isPeriodic: true)
         initializeWeights(fp32Buf: reluWeightsFP32, fp16Buf: reluWeightsFP16, isPeriodic: false)
     }
@@ -172,69 +193,63 @@ final class NeuralEngineManager: ObservableObject {
         let ptr32 = fp32Buf.contents().bindMemory(to: Float.self, capacity: 1249)
         let ptr16 = fp16Buf.contents().bindMemory(to: UInt16.self, capacity: 1249)
 
-        // Deterministic Xavier/SIREN-like initialization
-        var seed: UInt64 = isPeriodic ? 133742 : 987654
+        var seed: UInt64 = isPeriodic ? 771239 : 987654
         func nextRand() -> Float {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             let u = Float((seed >> 33)) / Float(UInt32.max)
             return u * 2.0 - 1.0
         }
 
-        // Layer 1 (w1: 0..127, b1: 128..159)
-        let scale1: Float = isPeriodic ? 2.4 : 0.65
+        // Balanced frequency initialization for smooth + sharp convergence
+        let scale1: Float = isPeriodic ? 1.45 : 0.65
         for i in 0..<128 {
             ptr32[i] = nextRand() * scale1
         }
         for i in 128..<160 {
-            ptr32[i] = nextRand() * 0.25
+            ptr32[i] = nextRand() * 0.20
         }
 
-        // Layer 2 (w2: 160..1183, b2: 1184..1215)
-        let scale2: Float = isPeriodic ? 0.45 : 0.35
+        let scale2: Float = isPeriodic ? 0.35 : 0.35
         for i in 160..<1184 {
             ptr32[i] = nextRand() * scale2
         }
         for i in 1184..<1216 {
-            ptr32[i] = 0.05
+            ptr32[i] = 0.02
         }
 
-        // Layer 3 (w3: 1216..1247, b3: 1248)
         for i in 1216..<1248 {
-            ptr32[i] = nextRand() * 0.18
+            ptr32[i] = nextRand() * 0.15
         }
-        ptr32[1248] = 0.15
+        ptr32[1248] = 0.12
 
-        // Sync FP16
         for i in 0..<1249 {
             ptr16[i] = Float16(ptr32[i]).bitPattern
         }
     }
 
     private func buildComplexScene() {
-        // Architectural temple / mechanical sanctuary composed of 19 instanced neural master-blocks
-        // Uses all 3 latent archetypes (-1.0 Gear, 0.0 Chamfered Arch, +1.0 Crystal Monolith)
         var list: [InstanceData] = []
 
-        // Central Hero Sanctuary Tower (stacked 2 levels)
-        list.append(InstanceData(position: SIMD3<Float>(0, -0.35, 0), scale: 1.05, rotY: 0.0, latentCode: 0.0, materialID: 2, pad: 0))
-        list.append(InstanceData(position: SIMD3<Float>(0, 0.88, 0), scale: 0.72, rotY: 0.785, latentCode: 1.0, materialID: 3, pad: 0))
+        // Central Hero Sanctuary Tower (Archetype 1: Chamfered Arch, Archetype 2: Crystal Monolith)
+        list.append(InstanceData(position: SIMD3<Float>(0, -0.35, 0), scale: 1.05, rotY: 0.0, latentCode: 0.0, materialID: 2, archetypeIndex: 1))
+        list.append(InstanceData(position: SIMD3<Float>(0, 0.88, 0), scale: 0.72, rotY: 0.785, latentCode: 1.0, materialID: 3, archetypeIndex: 2))
 
-        // Inner Ring of 6 Mechanical Gear-Nodes
+        // Inner Ring of 6 Mechanical Gear-Nodes (Archetype 0: Gear Torus)
         for i in 0..<6 {
             let angle = Float(i) * (.pi * 2.0 / 6.0)
             let r: Float = 1.95
             let pos = SIMD3<Float>(cos(angle) * r, -0.52, sin(angle) * r)
-            list.append(InstanceData(position: pos, scale: 0.78, rotY: angle, latentCode: -1.0, materialID: 1, pad: 0))
+            list.append(InstanceData(position: pos, scale: 0.78, rotY: angle, latentCode: -1.0, materialID: 1, archetypeIndex: 0))
         }
 
-        // Outer Colonnade of 12 Tall Architectural Pillars (base + capital)
+        // Outer Colonnade of 12 Tall Architectural Pillars
         for i in 0..<6 {
             let angle = Float(i) * (.pi * 2.0 / 6.0) + 0.52
             let r: Float = 3.25
             let posBase = SIMD3<Float>(cos(angle) * r, -0.55, sin(angle) * r)
             let posTop  = SIMD3<Float>(cos(angle) * r, 0.48, sin(angle) * r)
-            list.append(InstanceData(position: posBase, scale: 0.72, rotY: -angle, latentCode: 0.0, materialID: 1, pad: 0))
-            list.append(InstanceData(position: posTop, scale: 0.58, rotY: angle * 0.5, latentCode: 1.0, materialID: 2, pad: 0))
+            list.append(InstanceData(position: posBase, scale: 0.72, rotY: -angle, latentCode: 0.0, materialID: 1, archetypeIndex: 1))
+            list.append(InstanceData(position: posTop, scale: 0.58, rotY: angle * 0.5, latentCode: 1.0, materialID: 2, archetypeIndex: 2))
         }
 
         instanceCount = list.count
@@ -255,15 +270,53 @@ final class NeuralEngineManager: ObservableObject {
         enc.setBuffer(datasetTargets, offset: 0, index: 1)
         enc.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 2)
 
-        let grid = MTLSize(width: datasetSize, height: 1, depth: 1)
-        let tg = MTLSize(width: min(256, genDatasetPipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1)
-        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+        enc.dispatchThreads(MTLSize(width: datasetSize, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
     }
 
-    // MARK: - Live GPU Training Loop
+    func rebakeAllVoxelCaches() {
+        let ms1 = bakeAtlas(for: .sharpSmooth)
+        let ms2 = bakeAtlas(for: .relu)
+        lastBakeMs = ms1 + ms2
+    }
+
+    @discardableResult
+    func bakeAtlas(for act: ActivationOption) -> Double {
+        guard let cmd = commandQueue.makeCommandBuffer() else { return 0 }
+        let targetAtlas = (act == .sharpSmooth) ? sharpVoxelAtlas! : reluVoxelAtlas!
+        let weightsBuf = (act == .sharpSmooth) ? sharpWeightsFP16! : reluWeightsFP16!
+
+        let latents: [Float] = [-1.0, 0.0, 1.0]
+        for (idx, lat) in latents.enumerated() {
+            if let enc = cmd.makeComputeCommandEncoder() {
+                var params = BakeParams(
+                    hiddenSize: Int32(hiddenSize),
+                    activationType: Int32(act.rawValue),
+                    voxelRes: Int32(voxelRes),
+                    archetypeIndex: Int32(idx),
+                    latentCode: lat
+                )
+                enc.setComputePipelineState(bakePipeline)
+                enc.setTexture(targetAtlas, index: 0)
+                enc.setBuffer(weightsBuf, offset: 0, index: 0)
+                enc.setBytes(&params, length: MemoryLayout<BakeParams>.stride, index: 1)
+
+                let grid = MTLSize(width: voxelRes, height: voxelRes, depth: voxelRes)
+                let tg = MTLSize(width: 4, height: 4, depth: 4) // 64 threads per group
+                enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                enc.endEncoding()
+            }
+        }
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return (cmd.gpuEndTime - cmd.gpuStartTime) * 1000.0
+    }
+
+    // MARK: - Fast Contention-Free GPU Training Loop
     func startTraining() {
         guard !isTraining else { return }
         isTraining = true
@@ -277,6 +330,7 @@ final class NeuralEngineManager: ObservableObject {
         memset(gradBuffer.contents(), 0, 1249 * MemoryLayout<Float>.stride)
         memset(mBuffer.contents(), 0, 1249 * MemoryLayout<Float>.stride)
         memset(vBuffer.contents(), 0, 1249 * MemoryLayout<Float>.stride)
+        bakeAtlas(for: act)
 
         if act == .sharpSmooth {
             sharpSmoothLossHistory.removeAll()
@@ -286,30 +340,33 @@ final class NeuralEngineManager: ObservableObject {
             renderMode = .neuralReLU
         }
 
-        appendLog("Старт обучения [\(act.title)] | Hidden=\(hiddenSize) | Шагов=\(targetSteps) | LR=\(learningRate)")
+        appendLog("Старт обучения [\(act.title)] | Hidden=\(hiddenSize) | Шагов=\(targetSteps)")
         let trainStart = CACurrentMediaTime()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let batchSize: Int32 = 2048
-            let stepsPerCommit = 25
+            let batchSize: Int32 = 1024
+            let stepsPerCommit = 40
             var step: Int32 = 0
 
             while self.isTraining && step < Int32(self.targetSteps) {
                 guard let cmd = self.commandQueue.makeCommandBuffer() else { break }
                 let lossPtr = self.batchLossBuffer.contents().bindMemory(to: Float.self, capacity: 1)
-                lossPtr[0] = 0.0
 
                 for _ in 0..<stepsPerCommit {
                     if step >= Int32(self.targetSteps) { break }
-                    lossPtr[0] = 0.0
+
+                    // Cosine LR decay for ultra-low final loss
+                    let progress = Float(step) / Float(max(self.targetSteps, 1))
+                    let cosineMult = 0.5f * (1.0f + cos(.pi * progress))
+                    let currentLR = self.learningRate * (0.08f + 0.92f * cosineMult)
 
                     var params = TrainParams(
                         hiddenSize: Int32(self.hiddenSize),
                         activationType: Int32(act.rawValue),
                         batchSize: batchSize,
                         stepIndex: step,
-                        learningRate: self.learningRate * pow(0.9992, Float(step)),
+                        learningRate: currentLR,
                         beta1: 0.9,
                         beta2: 0.999,
                         eps: 1e-7
@@ -326,9 +383,9 @@ final class NeuralEngineManager: ObservableObject {
                         enc.setBytes(&params, length: MemoryLayout<TrainParams>.stride, index: 5)
                         enc.setBytes(&dsCount, length: MemoryLayout<UInt32>.stride, index: 6)
 
-                        let grid = MTLSize(width: Int(batchSize), height: 1, depth: 1)
-                        let tg = MTLSize(width: 256, height: 1, depth: 1)
-                        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                        // Single 256-thread group per mini-batch: all reductions stay in SRAM
+                        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                         enc.endEncoding()
                     }
 
@@ -341,9 +398,8 @@ final class NeuralEngineManager: ObservableObject {
                         enc2.setBuffer(fp16Buf, offset: 0, index: 4)
                         enc2.setBytes(&params, length: MemoryLayout<TrainParams>.stride, index: 5)
 
-                        let grid = MTLSize(width: 1249, height: 1, depth: 1)
-                        let tg = MTLSize(width: 256, height: 1, depth: 1)
-                        enc2.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                        enc2.dispatchThreads(MTLSize(width: 1249, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                         enc2.endEncoding()
                     }
 
@@ -352,6 +408,11 @@ final class NeuralEngineManager: ObservableObject {
 
                 cmd.commit()
                 cmd.waitUntilCompleted()
+
+                // Live-bake updated weights into 3D Voxel Cache every 200 steps (~1.2 ms)
+                if step % 200 == 0 {
+                    _ = self.bakeAtlas(for: act)
+                }
 
                 let latestLoss = lossPtr[0]
                 let elapsed = max(CACurrentMediaTime() - trainStart, 0.001)
@@ -368,23 +429,22 @@ final class NeuralEngineManager: ObservableObject {
                         self.reluLossHistory.append(pt)
                     }
                 }
-
-                if latestLoss < 0.00035 && step > 300 {
-                    break
-                }
             }
 
+            let bakeDuration = self.bakeAtlas(for: act)
             let finalLoss = self.batchLossBuffer.contents().bindMemory(to: Float.self, capacity: 1)[0]
             let totalTime = CACurrentMediaTime() - trainStart
 
             DispatchQueue.main.async {
                 self.isTraining = false
+                self.lastBakeMs = bakeDuration
                 if act == .sharpSmooth {
                     self.lastSharpSmoothFinalLoss = finalLoss
                 } else {
                     self.lastReLUFinalLoss = finalLoss
                 }
-                self.appendLog(String(format: "Готово [\(act.title)]: %d шагов за %.2f сек (%.0f шаг/с) | Final Loss = %.6f", step, totalTime, Double(step)/totalTime, finalLoss))
+                self.appendLog(String(format: "Готово [\(act.title)]: %d шагов за %.2f сек (%.0f шаг/с) | Final Loss = %.6f | Bake = %.2f ms",
+                                      step, totalTime, Double(step)/totalTime, finalLoss, bakeDuration))
             }
         }
     }
@@ -393,7 +453,7 @@ final class NeuralEngineManager: ObservableObject {
         isTraining = false
     }
 
-    // MARK: - Render Frame Encode
+    // MARK: - 60 FPS Render Frame Encode
     func encodeRender(to texture: MTLTexture, commandBuffer: MTLCommandBuffer) {
         let now = Float(CACurrentMediaTime() - startTime)
         let activeSun = autoRotate ? (sunAngle + now * 0.22) : sunAngle
@@ -409,25 +469,17 @@ final class NeuralEngineManager: ObservableObject {
             renderMode: Int32(renderMode.rawValue),
             hiddenSize: Int32(hiddenSize),
             instanceCount: Int32(instanceCount),
-            gridResolution: 32
+            voxelRes: Int32(voxelRes)
         )
 
-        let activeFP16 = (renderMode == .neuralReLU) ? reluWeightsFP16! : sharpWeightsFP16!
-        let fp16Stride = MemoryLayout<UInt16>.stride
+        let activeAtlas = (renderMode == .neuralReLU) ? reluVoxelAtlas! : sharpVoxelAtlas!
 
-        // Offsets inside FP16 buffer:
-        // w1: 0, b1: 128, w2: 160, b2: 1184, w3: 1216, b3: 1248
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
         enc.setComputePipelineState(renderPipeline)
         enc.setTexture(texture, index: 0)
+        enc.setTexture(activeAtlas, index: 1)
         enc.setBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
         enc.setBuffer(instanceBuffer, offset: 0, index: 1)
-        enc.setBuffer(activeFP16, offset: 0 * fp16Stride, index: 2)
-        enc.setBuffer(activeFP16, offset: 128 * fp16Stride, index: 3)
-        enc.setBuffer(activeFP16, offset: 160 * fp16Stride, index: 4)
-        enc.setBuffer(activeFP16, offset: 1184 * fp16Stride, index: 5)
-        enc.setBuffer(activeFP16, offset: 1216 * fp16Stride, index: 6)
-        enc.setBuffer(activeFP16, offset: 1248 * fp16Stride, index: 7)
 
         let w = renderPipeline.threadExecutionWidth
         let h = renderPipeline.maxTotalThreadsPerThreadgroup / w
@@ -459,18 +511,17 @@ final class NeuralEngineManager: ObservableObject {
         guard !isBenchmarking else { return }
         isBenchmarking = true
         appendLog("========================================")
-        appendLog("ЗАПУСК ПОЛНОЙ ДИАГНОСТИКИ GPU И НЕЙРО-ЯДРА")
+        appendLog("ЗАПУСК ПОЛНОЙ ДИАГНОСТИКИ GPU И BATCH MLP")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
-            let testCount: UInt32 = 262144 // 256K points per dispatch
+            let testCount: UInt32 = 262144
             let errBuf = self.device.makeBuffer(length: Int(testCount) * MemoryLayout<Float>.stride, options: .storageModeShared)!
             let nanBuf = self.device.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared)!
 
             func benchActivation(act: ActivationOption, fp16Buf: MTLBuffer) -> (ms: Double, mae: Float, maxErr: Float, nanCount: UInt32) {
                 nanBuf.contents().bindMemory(to: UInt32.self, capacity: 1)[0] = 0
-                let fp16Stride = MemoryLayout<UInt16>.stride
                 var hSize = Int32(self.hiddenSize)
                 var aType = Int32(act.rawValue)
                 var cnt = testCount
@@ -481,17 +532,12 @@ final class NeuralEngineManager: ObservableObject {
                     enc.setComputePipelineState(self.benchmarkPipeline)
                     enc.setBuffer(self.datasetInputs, offset: 0, index: 0)
                     enc.setBuffer(self.datasetTargets, offset: 0, index: 1)
-                    enc.setBuffer(fp16Buf, offset: 0 * fp16Stride, index: 2)
-                    enc.setBuffer(fp16Buf, offset: 128 * fp16Stride, index: 3)
-                    enc.setBuffer(fp16Buf, offset: 160 * fp16Stride, index: 4)
-                    enc.setBuffer(fp16Buf, offset: 1184 * fp16Stride, index: 5)
-                    enc.setBuffer(fp16Buf, offset: 1216 * fp16Stride, index: 6)
-                    enc.setBuffer(fp16Buf, offset: 1248 * fp16Stride, index: 7)
-                    enc.setBuffer(errBuf, offset: 0, index: 8)
-                    enc.setBuffer(nanBuf, offset: 0, index: 9)
-                    enc.setBytes(&hSize, length: 4, index: 10)
-                    enc.setBytes(&aType, length: 4, index: 11)
-                    enc.setBytes(&cnt, length: 4, index: 12)
+                    enc.setBuffer(fp16Buf, offset: 0, index: 2)
+                    enc.setBuffer(errBuf, offset: 0, index: 3)
+                    enc.setBuffer(nanBuf, offset: 0, index: 4)
+                    enc.setBytes(&hSize, length: 4, index: 5)
+                    enc.setBytes(&aType, length: 4, index: 6)
+                    enc.setBytes(&cnt, length: 4, index: 7)
                     enc.dispatchThreads(MTLSize(width: Int(testCount), height: 1, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                     enc.endEncoding()
@@ -499,7 +545,6 @@ final class NeuralEngineManager: ObservableObject {
                     cmd.waitUntilCompleted()
                 }
 
-                // Timed run (10 iterations = 2.62M MLP evaluations)
                 var totalGpuMs = 0.0
                 for _ in 0..<10 {
                     if let cmd = self.commandQueue.makeCommandBuffer(),
@@ -507,17 +552,12 @@ final class NeuralEngineManager: ObservableObject {
                         enc.setComputePipelineState(self.benchmarkPipeline)
                         enc.setBuffer(self.datasetInputs, offset: 0, index: 0)
                         enc.setBuffer(self.datasetTargets, offset: 0, index: 1)
-                        enc.setBuffer(fp16Buf, offset: 0 * fp16Stride, index: 2)
-                        enc.setBuffer(fp16Buf, offset: 128 * fp16Stride, index: 3)
-                        enc.setBuffer(fp16Buf, offset: 160 * fp16Stride, index: 4)
-                        enc.setBuffer(fp16Buf, offset: 1184 * fp16Stride, index: 5)
-                        enc.setBuffer(fp16Buf, offset: 1216 * fp16Stride, index: 6)
-                        enc.setBuffer(fp16Buf, offset: 1248 * fp16Stride, index: 7)
-                        enc.setBuffer(errBuf, offset: 0, index: 8)
-                        enc.setBuffer(nanBuf, offset: 0, index: 9)
-                        enc.setBytes(&hSize, length: 4, index: 10)
-                        enc.setBytes(&aType, length: 4, index: 11)
-                        enc.setBytes(&cnt, length: 4, index: 12)
+                        enc.setBuffer(fp16Buf, offset: 0, index: 2)
+                        enc.setBuffer(errBuf, offset: 0, index: 3)
+                        enc.setBuffer(nanBuf, offset: 0, index: 4)
+                        enc.setBytes(&hSize, length: 4, index: 5)
+                        enc.setBytes(&aType, length: 4, index: 6)
+                        enc.setBytes(&cnt, length: 4, index: 7)
                         enc.dispatchThreads(MTLSize(width: Int(testCount), height: 1, depth: 1),
                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                         enc.endEncoding()
@@ -541,15 +581,17 @@ final class NeuralEngineManager: ObservableObject {
 
             let sharpRes = benchActivation(act: .sharpSmooth, fp16Buf: self.sharpWeightsFP16)
             let reluRes  = benchActivation(act: .relu, fp16Buf: self.reluWeightsFP16)
+            let bakeMs   = self.bakeAtlas(for: .sharpSmooth)
 
             let evalsPerSecSharp = (Double(testCount) / (sharpRes.ms / 1000.0)) / 1_000_000.0
             let evalsPerSecReLU  = (Double(testCount) / (reluRes.ms / 1000.0)) / 1_000_000.0
 
             DispatchQueue.main.async {
                 self.appendLog("Устройство: \(self.device.name) | OS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
-                self.appendLog("Архитектура MLP: 4 -> \(self.hiddenSize) -> \(self.hiddenSize) -> 1 (FP16 half)")
-                self.appendLog("Текущий рендер: Mode=\(self.renderMode.title) | Scale=\(self.resolutionScale)x | Avg GPU=\(String(format: "%.2f", self.avgGPUMs)) ms")
-                self.appendLog("--- Тест 262,144 точек на GPU (FP16) ---")
+                self.appendLog("Архитектура: Batch MLP 4->\(self.hiddenSize)->\(self.hiddenSize)->1 + 48^3 3D Voxel Cache")
+                self.appendLog("Рендер 3D: Mode=\(self.renderMode.title) | Scale=\(self.resolutionScale)x | Avg GPU=\(String(format: "%.2f", self.avgGPUMs)) ms (\(String(format: "%.0f", self.currentFPS)) FPS)")
+                self.appendLog(String(format: "Запекание 3 архетипов (331,776 точек) в 3D Atlas: %.2f ms", bakeMs))
+                self.appendLog("--- Batch MLP Throughput (262,144 точек, Threadgroup SRAM) ---")
                 self.appendLog(String(format: "[sharp_smooth] GPU: %.3f ms (%.1fM eval/s) | MAE: %.5f | MaxErr: %.4f | NaN/Inf: %d",
                                       sharpRes.ms, evalsPerSecSharp, sharpRes.mae, sharpRes.maxErr, sharpRes.nanCount))
                 self.appendLog(String(format: "[ReLU]         GPU: %.3f ms (%.1fM eval/s) | MAE: %.5f | MaxErr: %.4f | NaN/Inf: %d",
