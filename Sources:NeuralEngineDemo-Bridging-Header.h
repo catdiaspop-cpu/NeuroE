@@ -1,1 +1,0 @@
-#include "Shaders/SharedTypes.h"
