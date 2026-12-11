@@ -358,8 +358,8 @@ final class NeuralEngineManager: ObservableObject {
 
                     // Cosine LR decay for ultra-low final loss
                     let progress = Float(step) / Float(max(self.targetSteps, 1))
-                    let cosineMult = 0.5f * (1.0f + cos(.pi * progress))
-                    let currentLR = self.learningRate * (0.08f + 0.92f * cosineMult)
+                    let cosineMult = 0.5 * (1.0 + cos(Float.pi * progress))
+                    let currentLR = self.learningRate * (0.08 + 0.92 * cosineMult)
 
                     var params = TrainParams(
                         hiddenSize: Int32(self.hiddenSize),
