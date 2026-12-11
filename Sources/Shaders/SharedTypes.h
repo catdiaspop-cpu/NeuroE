@@ -1,7 +1,9 @@
 #ifndef SharedTypes_h
 #define SharedTypes_h
 
+#ifndef __METAL_VERSION__
 #include <stdint.h>
+#endif
 #include <simd/simd.h>
 
 #define MAX_HIDDEN 32
