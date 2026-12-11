@@ -1,17 +1,12 @@
 #ifndef SharedTypes_h
 #define SharedTypes_h
 
+#include <stdint.h>
 #include <simd/simd.h>
 
 #define MAX_HIDDEN 32
 #define IN_DIM 4      // x, y, z, latent_code
 #define OUT_DIM 1     // SDF distance
-
-// Weight counts for max architecture: 4 -> 32 -> 32 -> 1
-// W1: 32 * 4 = 128, B1: 32
-// W2: 32 * 32 = 1024, B2: 32
-// W3: 1 * 32 = 32, B3: 1
-// Total floats = 1249
 
 struct NetworkWeightsFP32 {
     float w1[MAX_HIDDEN * IN_DIM];
@@ -59,8 +54,8 @@ struct TrainParams {
 struct LossSample {
     float lossValue;
     float fp16QuantError;
-    uint nanCount;
-    uint infCount;
+    uint32_t nanCount;
+    uint32_t infCount;
 };
 
 #endif /* SharedTypes_h */
