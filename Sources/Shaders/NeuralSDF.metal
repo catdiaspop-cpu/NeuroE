@@ -452,6 +452,21 @@ kernel void generateTrainingDataset(
 
 // Dispatched with 1 threadgroup of 256 threads per mini-batch:
 // Zero global atomic contention! Accumulates gradients in fast threadgroup SRAM.
+#define TRAINING_ACCUMULATOR_SCALE 1048576.0f
+
+inline void addTrainingAccumulator(threadgroup atomic_int* accumulator, float value) {
+    atomic_fetch_add_explicit(
+        accumulator,
+        int(round(value * TRAINING_ACCUMULATOR_SCALE)),
+        memory_order_relaxed
+    );
+}
+
+inline float readTrainingAccumulator(threadgroup atomic_int* accumulator) {
+    return float(atomic_load_explicit(accumulator, memory_order_relaxed))
+        / TRAINING_ACCUMULATOR_SCALE;
+}
+
 kernel void trainMiniBatchFast(
     device const float4* inputs [[buffer(0)]],
     device const float* targets [[buffer(1)]],
@@ -465,15 +480,15 @@ kernel void trainMiniBatchFast(
 ) {
     // Load weights into fast threadgroup memory once
     threadgroup float tgW[WEIGHT_COUNT];
-    threadgroup atomic_float tgGrad[WEIGHT_COUNT];
-    threadgroup atomic_float tgLoss;
+    threadgroup atomic_int tgGrad[WEIGHT_COUNT];
+    threadgroup atomic_int tgLoss;
 
     for (uint i = tid; i < WEIGHT_COUNT; i += tgSize) {
         tgW[i] = weightsFlat[i];
-        atomic_store_explicit(&tgGrad[i], 0.0f, memory_order_relaxed);
+        atomic_store_explicit(&tgGrad[i], 0, memory_order_relaxed);
     }
     if (tid == 0) {
-        atomic_store_explicit(&tgLoss, 0.0f, memory_order_relaxed);
+        atomic_store_explicit(&tgLoss, 0, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -517,23 +532,23 @@ kernel void trainMiniBatchFast(
         float diff = pred - target;
         float charb = sqrt(diff * diff + 1e-5f);
         float loss = 0.5f * diff * diff + 0.12f * charb;
-        atomic_fetch_add_explicit(&tgLoss, loss * invBatch, memory_order_relaxed);
+        addTrainingAccumulator(&tgLoss, loss * invBatch);
 
         float dPred = (diff + 0.12f * (diff / charb)) * invBatch;
-        atomic_fetch_add_explicit(&tgGrad[1248], dPred, memory_order_relaxed);
+        addTrainingAccumulator(&tgGrad[1248], dPred);
 
         float dA1[MAX_HIDDEN];
         for (int j = 0; j < H; ++j) dA1[j] = 0.0f;
 
         for (int i = 0; i < H; ++i) {
-            atomic_fetch_add_explicit(&tgGrad[1216 + i], dPred * a2[i], memory_order_relaxed);
+            addTrainingAccumulator(&tgGrad[1216 + i], dPred * a2[i]);
             float g2 = (params.activationType == 0) ? sharp_smooth_grad_f(z2[i]) : relu_grad_f(z2[i]);
             float dZ2 = dPred * tgW[1216 + i] * g2;
 
-            atomic_fetch_add_explicit(&tgGrad[1184 + i], dZ2, memory_order_relaxed);
+            addTrainingAccumulator(&tgGrad[1184 + i], dZ2);
             int row = 160 + i * MAX_HIDDEN;
             for (int j = 0; j < H; ++j) {
-                atomic_fetch_add_explicit(&tgGrad[row + j], dZ2 * a1[j], memory_order_relaxed);
+                addTrainingAccumulator(&tgGrad[row + j], dZ2 * a1[j]);
                 dA1[j] += dZ2 * tgW[row + j];
             }
         }
@@ -541,22 +556,22 @@ kernel void trainMiniBatchFast(
         for (int j = 0; j < H; ++j) {
             float g1 = (params.activationType == 0) ? sharp_smooth_grad_f(z1[j]) : relu_grad_f(z1[j]);
             float dZ1 = dA1[j] * g1;
-            atomic_fetch_add_explicit(&tgGrad[128 + j], dZ1, memory_order_relaxed);
+            addTrainingAccumulator(&tgGrad[128 + j], dZ1);
             int b = j * 4;
-            atomic_fetch_add_explicit(&tgGrad[b + 0], dZ1 * x.x, memory_order_relaxed);
-            atomic_fetch_add_explicit(&tgGrad[b + 1], dZ1 * x.y, memory_order_relaxed);
-            atomic_fetch_add_explicit(&tgGrad[b + 2], dZ1 * x.z, memory_order_relaxed);
-            atomic_fetch_add_explicit(&tgGrad[b + 3], dZ1 * x.w, memory_order_relaxed);
+            addTrainingAccumulator(&tgGrad[b + 0], dZ1 * x.x);
+            addTrainingAccumulator(&tgGrad[b + 1], dZ1 * x.y);
+            addTrainingAccumulator(&tgGrad[b + 2], dZ1 * x.z);
+            addTrainingAccumulator(&tgGrad[b + 3], dZ1 * x.w);
         }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = tid; i < WEIGHT_COUNT; i += tgSize) {
-        outGradFlat[i] = atomic_load_explicit(&tgGrad[i], memory_order_relaxed);
+        outGradFlat[i] = readTrainingAccumulator(&tgGrad[i]);
     }
     if (tid == 0) {
-        outLoss[0] = atomic_load_explicit(&tgLoss, memory_order_relaxed);
+        outLoss[0] = readTrainingAccumulator(&tgLoss);
     }
 }
 
